@@ -4,262 +4,344 @@ import json
 import time
 import re
 
-# --- Configuration ---
+# =========================
+#  STYLE
+# =========================
+
+APP_NAME = "SeoPilot AI"
+BRAND_COLOR = "#2D6CDF"  # Blue SaaS
+
+def inject_global_styles():
+    st.markdown(
+        f"""
+        <style>
+        .stApp {{
+            background-color: #0B1220;
+        }}
+        .metric-card {{
+            background: #0F172A;
+            border-radius: 14px;
+            padding: 1rem 1.25rem;
+            border: 1px solid rgba(148,163,184,0.25);
+        }}
+        .brand-gradient {{
+            background: linear-gradient(90deg, {BRAND_COLOR}, #38bdf8);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }}
+        .stTextInput > div > div > input,
+        .stTextArea textarea {{
+            background-color: #020617;
+            color: white;
+        }}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+# =========================
+# CONFIG
+# =========================
+
 GEMINI_MODEL_NAME = "gemini-2.5-flash-preview-09-2025"
 GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models/"
 
-# --- PRODUCTION ENDPOINTS ---
-# Endpoints for external crawling and SERP data
-CRAWLER_API_ENDPOINT = "http://api.scraperapi.com/" 
+CRAWLER_API_ENDPOINT = "http://api.scraperapi.com/"
 SERPAPI_ENDPOINT = "https://serpapi.com/search"
 
-# --- Utility Functions ---
+
+# =========================
+# HELPERS
+# =========================
 
 def exponential_backoff_fetch(url, payload, api_key, max_retries=5):
-    """
-    Handles API requests with exponential backoff for Gemini.
-    """
-    headers = {'Content-Type': 'application/json'}
-    
+    headers = {"Content-Type": "application/json"}
+
     for attempt in range(max_retries):
         try:
             full_url = f"{url}?key={api_key}"
-            response = requests.post(full_url, headers=headers, data=json.dumps(payload), timeout=120) 
-            response.raise_for_status() 
+            response = requests.post(full_url, headers=headers, data=json.dumps(payload), timeout=120)
+            response.raise_for_status()
             return response.json()
 
-        except requests.exceptions.RequestException as e:
-            if attempt < max_retries - 1 and (response.status_code >= 500 or response.status_code == 429):
-                # Only retry on 5xx or rate limit (429) errors
-                wait_time = 2 ** attempt
-                time.sleep(wait_time)
+        except requests.exceptions.RequestException:
+            if attempt < max_retries - 1:
+                time.sleep(2 ** attempt)
             else:
-                st.exception(e)
+                st.error("AI request failed. Try again later.")
+                st.stop()
+    return None
+
+
+def _clean_html_to_text(html: str) -> str:
+    html = re.sub(r"<script.*?>.*?</script>", " ", html, flags=re.DOTALL)
+    html = re.sub(r"<style.*?>.*?</style>", " ", html, flags=re.DOTALL)
+
+    body_match = re.search(r"<body.*?>(.*?)</body>", html, flags=re.DOTALL)
+    body_html = body_match.group(1) if body_match else html
+
+    for tag in ["nav", "header", "footer", "aside"]:
+        body_html = re.sub(rf"<{tag}.*?>.*?</{tag}>", " ", body_html, flags=re.DOTALL)
+
+    text = re.sub(r"<[^>]+>", " ", body_html)
+    text = re.sub(r"\s+", " ", text).strip()
+
+    return text
+
+
+def fetch_url_content(url, crawler_key):
+    with st.spinner("Fetching & cleaning content..."):
+        params = {"api_key": crawler_key, "url": url, "render": "false", "country_code": "us"}
+
+        try:
+            resp = requests.get(CRAWLER_API_ENDPOINT, params=params, timeout=40)
+            resp.raise_for_status()
+            cleaned = _clean_html_to_text(resp.text)
+
+            if len(cleaned) < 100:
+                st.error("Content too short to audit.")
                 return None
-    return None
 
-def fetch_url_content(url, crawler_api_key):
-    """
-    Fetches the raw text content of the provided URL using ScraperAPI.
-    """
-    st.info(f"Attempting to crawl URL to fetch content using ScraperAPI...")
-    params = {"api_key": crawler_api_key, "url": url, "render": "false", "country_code": "us"}
-    
-    try:
-        crawler_response = requests.get(CRAWLER_API_ENDPOINT, params=params, timeout=45)
-        crawler_response.raise_for_status()
-        fetched_content = crawler_response.text 
-        
-        if fetched_content and len(fetched_content) > 100:
-            # Simple way to clean up the content: extract text within <body> tags
-            clean_content_match = re.search(r'<body.*?>(.*?)</body>', fetched_content, re.DOTALL | re.IGNORECASE)
-            clean_content = clean_content_match.group(1) if clean_content_match else fetched_content
-            
-            # The LLM will perform the final cleaning, we just need the raw text block
-            st.success(f"Successfully fetched ~{len(clean_content)} characters from URL via ScraperAPI.")
-            return clean_content
-        else:
-            st.error("ScraperAPI returned empty or short content. Cannot proceed with audit.")
+            return cleaned
+
+        except Exception:
+            st.error("Failed to fetch URL content.")
             return None
-            
-    except requests.exceptions.RequestException as e:
-        st.error(f"ScraperAPI call failed. Check the API key and URL. Error: {e}")
-        return None
 
-def discover_seo_topic(crawled_content, api_key):
-    """
-    Uses Gemini to find the primary SEO keyword from the content.
-    """
-    st.info("Step 1: Analyzing content to discover primary SEO topic...")
-    
+
+# =========================
+# AI LOGIC
+# =========================
+
+def discover_seo_topic(content, api_key):
     prompt = f"""
-    Analyze the following article content. Your sole task is to determine and output the single, most specific, long-tail primary SEO keyword or topic phrase the article is clearly trying to rank for.
-    
-    Do NOT include any extra text, headings, or explanations. Only output the topic phrase.
-    
-    Article Content (first 1500 chars):
-    ---
-    {crawled_content[:1500]}
-    ---
-    """
-    
+Extract a single long-tail SEO keyword from this article.
+Ignore words like wordpress.com, login, menu, category, etc.
+Return ONLY the keyword.
+
+Content:
+{content[:1500]}
+"""
+
     payload = {"contents": [{"parts": [{"text": prompt}]}]}
+    data = exponential_backoff_fetch(f"{GEMINI_API_BASE_URL}{GEMINI_MODEL_NAME}:generateContent", payload, api_key)
 
-    response_json = exponential_backoff_fetch(f"{GEMINI_API_BASE_URL}{GEMINI_MODEL_NAME}:generateContent", payload, api_key)
-
-    if response_json and response_json.get('candidates'):
-        topic = response_json['candidates'][0].get('content', {}).get('parts', [{}])[0].get('text', 'Failed to discover topic.')
-        topic = topic.strip().replace('"', '').replace("'", "") # Clean up output
-        st.success(f"Discovered Primary Topic: **{topic}**")
-        return topic
-    
+    if data:
+        t = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        return t.replace('"', "")
     return None
 
-def fetch_serp_data(query, serp_api_key):
-    """
-    Fetches raw, structured SERP data using SerpAPI.
-    """
-    st.info("Step 2: Fetching raw SERP data using SerpAPI...")
-    params = {"api_key": serp_api_key, "engine": "google", "q": query, "location": "United States", "gl": "us", "hl": "en"}
+
+def fetch_serp_data(query, serp_key):
+    params = {
+        "api_key": serp_key,
+        "engine": "google",
+        "q": query,
+        "gl": "us",
+        "hl": "en",
+    }
+
     try:
-        response = requests.get(SERPAPI_ENDPOINT, params=params, timeout=15)
-        response.raise_for_status()
-        data = response.json()
-        
-        organic_results = data.get('organic_results', [])[:5]
-        serp_markdown = "### 🥇 Top 5 Ranking Competitors (SerpAPI Data)\n"
-        if not organic_results:
-            serp_markdown += "*No organic results found.*\n"
-            return serp_markdown
-            
-        for i, result in enumerate(organic_results):
-            serp_markdown += f"**{i+1}.** [{result.get('title', 'N/A')}]({result.get('link', '#')})\n"
-            serp_markdown += f"   *Snippet:* {result.get('snippet', 'N/A')}\n\n"
-        
-        if data.get('related_questions'):
-            paa_questions = [q['question'] for q in data['related_questions'][:3]]
-            serp_markdown += "### 💡 People Also Ask (PAA) Insights\n"
-            serp_markdown += "*Use these questions as H3/FAQ topics to increase topical coverage.*\n"
-            serp_markdown += "\n".join([f"- {q}" for q in paa_questions]) + "\n"
+        resp = requests.get(SERPAPI_ENDPOINT, params=params, timeout=10)
+        data = resp.json()
+        organic = data.get("organic_results", [])[:5]
 
-        return serp_markdown
-        
-    except requests.exceptions.RequestException as e:
-        st.error(f"SerpAPI call failed. Proceeding without competitor data. Error: {e}")
-        return "*SerpAPI data fetch failed. Report will rely on Gemini's internal Google Search grounding only.*"
+        md = "### 🥇 Top 5 Competitors\n"
+        for i, r in enumerate(organic):
+            md += f"**{i+1}. [{r.get('title')}]({r.get('link')})**\n"
+            md += f"{r.get('snippet','')}\n\n"
 
-def run_url_audit(url, target_topic, api_key, crawled_content, serp_api_key):
-    """
-    Content Auditor: Generates a comprehensive Markdown audit report.
-    """
-    
-    # 1. Fetch SerpAPI Data
-    serp_data_markdown = fetch_serp_data(target_topic, serp_api_key)
-        
-    # 2. Construct the Master Audit Prompt for Gemini
-    content_to_analyze = f"\n\n--- ARTICLE TEXT START ---\n{crawled_content[:3000]}...\n--- ARTICLE TEXT END ---\n"
-    
-    audit_prompt = f"""
-    You are a Content Auditor and SEO Strategist. Your goal is to generate a comprehensive, actionable audit report for the article at URL: {url} targeting the discovered primary keyword: '{target_topic}'.
-    
-    **CRITICAL INSTRUCTION:** Perform the audit by **critically reviewing the provided ARTICLE TEXT** and comparing its coverage against the current top-ranking SERP competition (which you must research using the Google Search tool).
-    
-    **Task:** Generate a single, highly readable **Markdown Report** summarizing the findings.
-    
-    # 🔍 SEO Content Audit Report: {target_topic}
-    
-    ## 🎯 Overall Strategic Verdict (The 4 R's)
-    Based on your analysis of the provided article text and competitor SERP data, provide a definitive action: **[REWRITE | REFRESH | RETIRE/CONSOLIDATE | REPLICATE]**
-    
-    ## ✅ Strengths (What's Already Good)
-    * List 3 key elements that demonstrate strong SEO or content quality found in the article text (e.g., strong H1, clear formatting, good E-E-A-T signals).
-    
-    ## ❌ Weaknesses & Gaps (What Needs to Be Changed)
-    * List 3 critical information gaps or structural deficiencies found by comparing the article text to top-ranking competitors in your SERP research.
-    
-    ## 📝 Priority Action Plan
-    * Provide a numbered list of 3-5 immediate, actionable steps to implement the verdict and close the identified gaps.
+        return md
 
-    {content_to_analyze}
-    """
-    
-    payload = {"contents": [{"parts": [{"text": audit_prompt}]}], "tools": [{"google_search": {}}]}
+    except Exception:
+        return "_SERP fetch failed._"
 
-    st.info(f"Step 3: AI Auditor is performing comparative analysis for '{target_topic}'...")
-    response_json = exponential_backoff_fetch(f"{GEMINI_API_BASE_URL}{GEMINI_MODEL_NAME}:generateContent", payload, api_key)
-    
-    if response_json and response_json.get('candidates'):
-        report = response_json['candidates'][0].get('content', {}).get('parts', [{}])[0].get('text', 'Failed to generate audit report.')
-        final_report = report + "\n\n---\n" + serp_data_markdown
-        return final_report
-    return "Failed to generate audit report. Please check the API key."
 
-# --- Streamlit UI and Main App ---
+def run_url_audit(url, topic, api_key, content, serp_key):
+    serp_md = fetch_serp_data(topic, serp_key)
 
-# Placeholder functions for Tab 1 (Generator) logic (as they are not the focus)
-def generate_draft(topic, word_count, api_key): return f"# AI Draft: {topic}\n\n[Placeholder content.]", []
-def optimize_draft(draft, topic, api_key): return {"critique": "Placeholder", "seo_elements": {"title_tag": f"Optimized {topic}", "meta_description": "Optimized description.", "internal_links": []}}, {}
-def generate_cluster_ideas(topic, api_key): return "1. Idea One\n2. Idea Two"
+    prompt = f"""
+Create an SEO audit for this article targeting '{topic}'.
+
+Use this structure:
+
+# SEO Audit for {topic}
+
+## Verdict (Choose one)
+Rewrite / Refresh / Retire / Replicate
+
+## Strengths
+3–5 points
+
+## Weaknesses
+3–5 points
+
+## Action Plan
+5–7 steps
+
+CONTENT:
+{content[:3000]}
+"""
+
+    payload = {"contents": [{"parts": [{"text": prompt}]}], "tools": [{"google_search": {}}]}
+    data = exponential_backoff_fetch(f"{GEMINI_API_BASE_URL}{GEMINI_MODEL_NAME}:generateContent", payload, api_key)
+
+    if not data:
+        return "Audit failed."
+
+    report = data["candidates"][0]["content"]["parts"][0]["text"]
+    return report + "\n\n---\n" + serp_md
+
+
+# ----------- GENERATOR -----------
+
+def generate_draft(topic, wc, api_key):
+    prompt = f"""
+Write a {wc}-word SEO article on:
+{topic}
+
+Use:
+- H1, H2, H3
+- Markdown only
+- Human tone
+"""
+
+    payload = {"contents": [{"parts": [{"text": prompt}]}]}
+    data = exponential_backoff_fetch(f"{GEMINI_API_BASE_URL}{GEMINI_MODEL_NAME}:generateContent", payload, api_key)
+
+    return data["candidates"][0]["content"]["parts"][0]["text"]
+
+
+def optimize_draft(md, topic, api_key):
+    prompt = f"""
+Analyze this SEO article and return JSON with:
+
+critique_markdown
+title_tag
+meta_description
+recommended_h1
+suggested_h2s
+suggested_keywords
+faqs
+internal_link_anchor_suggestions
+
+ARTICLE:
+{md}
+"""
+
+    payload = {"contents": [{"parts": [{"text": prompt}]}]}
+    data = exponential_backoff_fetch(f"{GEMINI_API_BASE_URL}{GEMINI_MODEL_NAME}:generateContent", payload, api_key)
+
+    raw = data["candidates"][0]["content"]["parts"][0]["text"]
+
+    try:
+        return json.loads(raw)
+    except:
+        return {"critique_markdown": raw}
+
+
+def generate_cluster_ideas(topic, api_key):
+    prompt = f"""
+Generate 10 SEO topic cluster ideas for:
+{topic}
+
+Numbered list only.
+"""
+    payload = {"contents": [{"parts": [{"text": prompt}]}]}
+    data = exponential_backoff_fetch(f"{GEMINI_API_BASE_URL}{GEMINI_MODEL_NAME}:generateContent", payload, api_key)
+
+    return data["candidates"][0]["content"]["parts"][0]["text"]
+
+
+# =========================
+# UI
+# =========================
 
 def app():
-    st.set_page_config(layout="wide", page_title="Full AI SEO Pipeline")
-    
-    st.title("🤖 Full AI SEO Content Pipeline")
-    
-    # 🔑 NEW: Load API Keys from Streamlit Secrets
+    st.set_page_config(APP_NAME, "📈", layout="wide")
+    inject_global_styles()
+
+    # Load keys
     try:
-        gemini_api_key = st.secrets["GEMINI_API_KEY"]
-        crawler_api_key = st.secrets["SCRAPERAPI_KEY"]
-        serp_api_key = st.secrets["SERPAPI_KEY"]
-    except KeyError as e:
-        st.error(f"FATAL ERROR: Missing required API key in Streamlit Secrets: {e}. Please configure `.streamlit/secrets.toml` in your app settings.")
-        # Display a simplified sidebar message for clarity
-        with st.sidebar:
-            st.header("🔒 API Configuration")
-            st.warning("Keys are missing. Check Streamlit app secrets.")
-        return # Stop execution if keys are missing
+        gem = st.secrets["GEMINI_API_KEY"]
+        crawl = st.secrets["SCRAPERAPI_KEY"]
+        serp = st.secrets["SERPAPI_KEY"]
+    except:
+        st.error("Missing API keys in secrets.")
+        return
 
-    # Sidebar for API Keys - Simplified
-    with st.sidebar:
-        st.header("🔒 API Configuration")
-        st.success("API Keys loaded securely from Streamlit Secrets.")
-        st.markdown("---")
-        st.info("The application requires three API keys: Gemini, ScraperAPI, and SerpAPI.")
+    # Header
+    st.markdown("""
+        <h1 class="brand-gradient" style="font-size:2.4rem;">SeoPilot AI</h1>
+        <p style="color:#9CA3AF;">AI SEO content generator & auditor</p>
+    """, unsafe_allow_html=True)
 
+    tab1, tab2 = st.tabs(["✍️ Generate SEO Content", "🔍 Audit URL"])
 
-    tab1, tab2 = st.tabs(["📝 Content Generator (Draft & Optimize)", "🔍 Content Auditor (Auto-Discovery)"])
-
-    # --- TAB 1 (Generator Placeholder) ---
+    # ---- TAB 1 ----
     with tab1:
-        st.header("Step 1: AI Content Generation (Draft & Optimization)")
-        st.info("This tab uses placeholder functions. Input your topic and click 'Run'.")
-        
+        st.subheader("Generate & Optimize Content")
+        st.caption("Enter a topic, get a draft and SEO improvements.")
+
         col1, col2 = st.columns([2, 1])
-        with col1:
-            topic = st.text_input("SEO Topic / Pillar Title", placeholder="e.g., The Impact of Quantum Computing on Data Security in 2025", key="generator_topic")
-        with col2:
-            word_count = st.slider("Target Word Count (Approx.)", min_value=500, max_value=2500, step=100, value=1200, key="generator_word_count")
+        topic = col1.text_input("Topic", "")
+        wc = col2.slider("Word Count", 500, 2500, 1200, 100)
 
-        if st.button("Run Full Generation Pipeline", type="primary", key="tab1_run"):
-            if not topic: st.error("Please provide a topic."); return
-            # Execution logic using placeholder functions...
-            st.success("Generator Placeholder Ran.")
+        if st.button("🚀 Generate Draft"):
+            if topic.strip() == "":
+                st.error("Enter a topic.")
+            else:
 
-    # --- TAB 2 (Content Auditor) ---
+                with st.spinner("✍️ Generating draft..."):
+                    time.sleep(0.3)
+                    draft = generate_draft(topic, wc, gem)
+
+                st.markdown("### Draft")
+                st.markdown(f'<div class="metric-card">{draft}</div>', unsafe_allow_html=True)
+
+                with st.spinner("🧠 Optimizing for SEO..."):
+                    time.sleep(0.3)
+                    opt = optimize_draft(draft, topic, gem)
+
+                st.markdown("### SEO Critique")
+                st.markdown(f'<div class="metric-card">{opt.get("critique_markdown","")}</div>', unsafe_allow_html=True)
+
+                with st.spinner("🌐 Generating topic clusters..."):
+                    time.sleep(0.3)
+                    clusters = generate_cluster_ideas(topic, gem)
+
+                st.markdown("### Topic Cluster Ideas")
+                st.markdown(f'<div class="metric-card">{clusters}</div>', unsafe_allow_html=True)
+
+
+    # ---- TAB 2 ----
     with tab2:
-        st.header("🔍 Step 2: Full Content Audit (Auto-Discovery)")
-        st.error("🚨 All necessary keys are loaded from secrets, but the URL is REQUIRED.")
-        
-        url_to_audit = st.text_input(
-            "URL of Existing Content", 
-            placeholder="e.g., https://yourwebsite.com/article-to-audit",
-            key="audit_url"
-        )
+        st.subheader("Audit Existing Content")
 
-        if st.button("Run Full Content Audit", key="run_audit_btn"):
-            if not url_to_audit:
-                st.error("Please enter the URL of the content to audit.")
-                return
+        url = st.text_input("Enter URL")
 
-            # --- AUDIT EXECUTION ---
-            
-            # Stage 0: Crawl the URL
-            crawled_content = fetch_url_content(url_to_audit, crawler_api_key)
-            if not crawled_content: return # Stop if crawl fails
+        if st.button("🔍 Run Audit"):
 
-            # Stage 1: Auto-Discover Topic
-            target_topic = discover_seo_topic(crawled_content, gemini_api_key)
-            if target_topic is None or target_topic == 'Failed to discover topic.': 
-                st.error("Failed to automatically determine the SEO topic from the content."); return
-            
-            # Stage 2 & 3: Run Audit with Discovered Topic
-            audit_report = run_url_audit(url_to_audit, target_topic, gemini_api_key, crawled_content, serp_api_key)
+            with st.spinner("🌐 Fetching content..."):
+                time.sleep(0.3)
+                content = fetch_url_content(url, crawl)
+            if not content:
+                st.stop()
 
-            if audit_report:
-                st.success("✅ Comprehensive Audit Report Generated.")
-                st.markdown("---")
-                st.markdown(audit_report)
-                st.text_area("Raw Audit Report", audit_report, height=500)
+            with st.spinner("🎯 Detecting topic..."):
+                time.sleep(0.3)
+                topic = discover_seo_topic(content, gem)
+
+            st.markdown(f"### Detected Topic: **{topic}**")
+
+            with st.spinner("📊 Running audit..."):
+                time.sleep(0.3)
+                report = run_url_audit(url, topic, gem, content, serp)
+
+            st.markdown("### Audit Report")
+            st.markdown(f'<div class="metric-card">{report}</div>', unsafe_allow_html=True)
+
+
 
 if __name__ == "__main__":
     app()
