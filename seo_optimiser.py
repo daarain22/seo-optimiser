@@ -30,6 +30,7 @@ def exponential_backoff_fetch(url, payload, api_key, max_retries=5):
 
         except requests.exceptions.RequestException as e:
             if attempt < max_retries - 1 and (response.status_code >= 500 or response.status_code == 429):
+                # Only retry on 5xx or rate limit (429) errors
                 wait_time = 2 ** attempt
                 time.sleep(wait_time)
             else:
@@ -67,7 +68,7 @@ def fetch_url_content(url, crawler_api_key):
 
 def discover_seo_topic(crawled_content, api_key):
     """
-    NEW FUNCTION: Uses Gemini to find the primary SEO keyword from the content.
+    Uses Gemini to find the primary SEO keyword from the content.
     """
     st.info("Step 1: Analyzing content to discover primary SEO topic...")
     
@@ -173,7 +174,7 @@ def run_url_audit(url, target_topic, api_key, crawled_content, serp_api_key):
         return final_report
     return "Failed to generate audit report. Please check the API key."
 
-# --- Streamlit UI and Main App (Simplified) ---
+# --- Streamlit UI and Main App ---
 
 # Placeholder functions for Tab 1 (Generator) logic (as they are not the focus)
 def generate_draft(topic, word_count, api_key): return f"# AI Draft: {topic}\n\n[Placeholder content.]", []
@@ -185,22 +186,33 @@ def app():
     
     st.title("🤖 Full AI SEO Content Pipeline")
     
+    # 🔑 NEW: Load API Keys from Streamlit Secrets
+    try:
+        gemini_api_key = st.secrets["GEMINI_API_KEY"]
+        crawler_api_key = st.secrets["SCRAPERAPI_KEY"]
+        serp_api_key = st.secrets["SERPAPI_KEY"]
+    except KeyError as e:
+        st.error(f"FATAL ERROR: Missing required API key in Streamlit Secrets: {e}. Please configure `.streamlit/secrets.toml` in your app settings.")
+        # Display a simplified sidebar message for clarity
+        with st.sidebar:
+            st.header("🔒 API Configuration")
+            st.warning("Keys are missing. Check Streamlit app secrets.")
+        return # Stop execution if keys are missing
 
-    # Sidebar for API Keys
+    # Sidebar for API Keys - Simplified
     with st.sidebar:
-        st.header("🔑 API Configuration")
-        gemini_api_key = st.text_input("Gemini API Key", type="password")
+        st.header("🔒 API Configuration")
+        st.success("API Keys loaded securely from Streamlit Secrets.")
         st.markdown("---")
-        st.header("🔗 External Tool Keys (Required for Audit)")
-        crawler_api_key = st.text_input("ScraperAPI Key (URL Content)", type="password")
-        serp_api_key = st.text_input("SerpAPI Key (Competitor Data)", type="password")
+        st.info("The application requires three API keys: Gemini, ScraperAPI, and SerpAPI.")
+
 
     tab1, tab2 = st.tabs(["📝 Content Generator (Draft & Optimize)", "🔍 Content Auditor (Auto-Discovery)"])
 
     # --- TAB 1 (Generator Placeholder) ---
     with tab1:
         st.header("Step 1: AI Content Generation (Draft & Optimization)")
-        st.info("This tab uses placeholder functions. Input your API key, topic, and click 'Run'.")
+        st.info("This tab uses placeholder functions. Input your topic and click 'Run'.")
         
         col1, col2 = st.columns([2, 1])
         with col1:
@@ -209,14 +221,14 @@ def app():
             word_count = st.slider("Target Word Count (Approx.)", min_value=500, max_value=2500, step=100, value=1200, key="generator_word_count")
 
         if st.button("Run Full Generation Pipeline", type="primary", key="tab1_run"):
-            if not gemini_api_key: st.error("Please provide Gemini API Key."); return
+            if not topic: st.error("Please provide a topic."); return
             # Execution logic using placeholder functions...
             st.success("Generator Placeholder Ran.")
 
-    # --- TAB 2 (Content Auditor - NEW SIMPLIFIED FLOW) ---
+    # --- TAB 2 (Content Auditor) ---
     with tab2:
         st.header("🔍 Step 2: Full Content Audit (Auto-Discovery)")
-        st.error("🚨 ALL three API keys (Gemini, ScraperAPI, SerpAPI) are REQUIRED for this auto-discovery audit.")
+        st.error("🚨 All necessary keys are loaded from secrets, but the URL is REQUIRED.")
         
         url_to_audit = st.text_input(
             "URL of Existing Content", 
@@ -225,8 +237,8 @@ def app():
         )
 
         if st.button("Run Full Content Audit", key="run_audit_btn"):
-            if not all([gemini_api_key, crawler_api_key, serp_api_key, url_to_audit]):
-                st.error("Please provide the URL and all three API keys in the sidebar.")
+            if not url_to_audit:
+                st.error("Please enter the URL of the content to audit.")
                 return
 
             # --- AUDIT EXECUTION ---
